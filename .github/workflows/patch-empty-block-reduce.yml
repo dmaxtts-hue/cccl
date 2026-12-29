@@ -1,0 +1,90 @@
+name: patch-empty-block-reduce
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fix/cccl-11647
+          fetch-depth: 1
+          persist-credentials: true
+      - name: Patch empty nondeterministic sum
+        run: |
+          python3 << 'PY'
+          from pathlib import Path
+
+          header = Path("cub/cub/block/specializations/block_reduce_warp_reductions.cuh")
+          text = header.read_text()
+          old = "      return ApplyWarpAggregatesNonDeterministic<FullTile>(reduction_op, input, num_valid);\n"
+          new = (
+              "      // A warp with no valid inputs must contribute the additive identity. WarpReduce of zero\n"
+              "      // items returns lane 0's input unless the redux path runs, and those inputs are not\n"
+              "      // required to be initialized when num_valid == 0.\n"
+              "      const T warp_aggregate = (FullTile || warp_offset < num_valid) ? input : T{};\n"
+              "      return ApplyWarpAggregatesNonDeterministic<FullTile>(reduction_op, warp_aggregate, num_valid);\n"
+          )
+          count = text.count(old)
+          if count != 1:
+              raise SystemExit(f"header pattern count {count}")
+          header.write_text(text.replace(old, new, 1))
+
+          test = Path("cub/test/catch2_test_block_reduce.cu")
+          src = test.read_text()
+          marker = 'CUB_TEST("Block reduce works with custom op",\n'
+          insert = '''// num_valid == 0 leaves every input uninitialized. The nondeterministic sum must still
+          // return the additive identity, including for a 1-thread block and a sub-warp block.
+          CUB_TEST("Block reduce nondeterministic sum of an empty tile is zero",
+                   "[reduce][block]",
+                   CUB_SMALL,
+                   types,
+                   block_dim_xs,
+                   block_dim_yzs)
+          {
+            using type = c2h::get<0, TestType>;
+
+            constexpr int block_dim_x = c2h::get<1, TestType>::value;
+            constexpr int block_dim_y = c2h::get<2, TestType>::value;
+            constexpr int block_dim_z = block_dim_y;
+
+            c2h::device_vector<type> d_out(1);
+            c2h::device_vector<type> d_in;
+
+            block_reduce<cub::BlockReduceAlgorithm::BLOCK_REDUCE_WARP_REDUCTIONS_NONDETERMINISTIC,
+                         1,
+                         block_dim_x,
+                         block_dim_y,
+                         block_dim_z,
+                         type>(d_in, d_out, sum_partial_tile_op_t{}, cuda::std::numeric_limits<type>::max());
+
+            const c2h::host_vector<type> h_reference(1, type{});
+            REQUIRE_APPROX_EQ(h_reference, d_out);
+          }
+
+          '''
+          count = src.count(marker)
+          if count != 1:
+              raise SystemExit(f"test marker count {count}")
+          test.write_text(src.replace(marker, insert + marker, 1))
+          PY
+      - name: Commit and push
+        run: |
+          git config user.name "David Maximiliano Hermitte"
+          git config user.email "dmaxtts@gmail.com"
+          git add cub/cub/block/specializations/block_reduce_warp_reductions.cuh cub/test/catch2_test_block_reduce.cu
+          git diff --cached --stat
+          git commit -m "$(cat <<'EOF'
+          [CUB] Preserve the zero-valid nondeterministic BlockReduce sum
+
+          num_valid == 0 is in range and does not require inputs to be initialized.
+          WarpReduce of zero items returns lane 0's input for a 1-thread block and
+          for logical warps that miss the redux path, so an empty warp must still
+          publish T{}.
+
+          Signed-off-by: David Maximiliano Hermitte <dmaxtts@gmail.com>
+          EOF
+          )"
+          git push origin HEAD:fix/cccl-11647
